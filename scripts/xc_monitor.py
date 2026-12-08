@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""
+xxxclub.to torrent watcher.
+
+Flow (plain HTTP):
+  browse : /torrents/browse/all/            -> /torrents/details/~-<id>
+  detail : /torrents/details/~-<id>         -> poster + screenshot thumbnails
+  shot   : imgtraffic.com/1s/<date>/<hash>.jpeg   (160x90 thumbnail)
+           imgtraffic.com/z-1/<date>/<hash>.jpeg.html   (viewer)
+           imgtraffic.com/1/<date>/<hash>.jpeg          (the real file, 1920x1080)
+
+Photos are delivered as DOCUMENTS: the site's best copy is 1920x1080 and around
+90 KB, so sending it untouched costs nothing and keeps it bit-identical. A
+"photo" message would be recompressed for no benefit.
+
+One torrent per run, resumable: progress is checkpointed every 10 photos.
+"""
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime, timezone
+
+import requests
+
+from _gh_state import h as hid, load_state, save_state, acquire_lock, release_lock
+from _gh_state import load_state as _load, save_state as _save
+import _tg
+from _tg import tg
+
+BASE = "https://xxxclub.to"
+BROWSE = f"{BASE}/torrents/browse/all/"
+STATE_NAME = "torrents.json"
+CHAT = os.environ.get("XC_CHAT_ID", "") or os.environ.get("TORR_OWNER_ID", "")
+API = _tg.API
+
+MAX_ITEMS = int(os.environ.get("XC_MAX_ITEMS", "1"))
+RUN_BUDGET = float(os.environ.get("XC_RUN_BUDGET", "1200"))
+HARD_STOP = float(os.environ.get("XC_HARD_STOP", "1650"))
+GROUP = 10
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+H = {"User-Agent": UA,
+     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+     "Accept-Language": "en-US,en;q=0.9"}
+
+try:
+    from html import escape as esc
+except ImportError:
+    import html as _h
+    esc = _h.escape
+
+DETAIL_RE = re.compile(r'href="(/torrents/details/[^"]+)"[^>]*>([^<]{3,200})</a>')
+# the screenshot block: thumbnails on imgtraffic, each wrapped in its viewer link
+SHOT_RE = re.compile(
+    r'https://imgtraffic\.com/1s/(\d{4}/\d{2}/\d{2})/([A-Za-z0-9]+)\.jpeg')
+
+
+def _get(s, url, tries=3, timeout=60, headers=None, **kw):
+    last = None
+    for attempt in range(tries):
+        try:
+            r = s.get(url, headers=headers or H, timeout=timeout, **kw)
+            if r.status_code == 200:
+                return r
+            last = f"HTTP {r.status_code}"
+        except Exception as e:
+            last = type(e).__name__
+        if attempt < tries - 1:
+            time.sleep(2 * (attempt + 1))
+    print(f"  GET failed after {tries} ({last}): {url[:70]}", file=sys.stderr)
+    return None
+
+
+# ------------------------------------------------------------------ scraping
+def browse(s):
+    """Browse page -> [(details_path, title), ...] newest first."""
+    r = _get(s, BROWSE, timeout=60)
+    if r is None:
+        return []
+    out, seen = [], set()
+    for path, title in DETAIL_RE.findall(r.text):
+        title = re.sub(r"<[^>]+>", "", title).strip()
+        if path in seen or not title:
+            continue
+        seen.add(path)
+        out.append((path, esc(title)))
+    return out
+
+
+def detail(s, path):
+    """Detail page -> (title, [(date, hash), ...], poster_url|None)."""
+    r = _get(s, BASE + path, timeout=60)
+    if r is None:
+        return "", [], None
+    t = r.text
+    title = ""
+    m = re.search(r"<title>(.*?)</title>", t, re.S)
+    if m:
+        title = re.sub(r"\s*[-|]\s*XXXClub.*$", "", m.group(1)).strip()
+
+    shots, seen = [], set()
+    for date, hsh in SHOT_RE.findall(t):
+        k = (date, hsh)
+        if k not in seen:
+            seen.add(k)
+            shots.append(k)
+
+    poster = None
+    pm = re.search(r'class="detailsposter"[^>]*src="([^"]+)"', t)
+    if pm:
+        poster = pm.group(1)
+    return esc(title), shots, poster
+
+
+def original_url(date, hsh):
+    """/1s/ is the thumbnail; /1/ is the file it links to."""
+    return f"https://imgtraffic.com/1/{date}/{hsh}.jpeg"
+
+
+# ------------------------------------------------------- resumable progress
+def prog_name(path):
+    return "torrent_" + re.sub(r"[^0-9A-Za-z]", "", path)[-24:] + ".json"
+
+
+def get_progress(path):
+    try:
+        d = _load(prog_name(path))
+        return d if d.get("shots") else None
+    except Exception:
+        return None
+
+
+def put_progress(path, shots, sent, head_sent=False):
+    _save(prog_name(path), {"shots": shots, "sent": sent, "total": len(shots),
+                            "head_sent": bool(head_sent)})
+
+
+def drop_progress(path):
+    from _gh_state import _rq, _gh_headers
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    api = _tg.API.split("/bot")[0]
+    url = f"{api}/repos/{repo}/contents/state/{prog_name(path)}"
+    r = _rq.get(url, headers=_gh_headers(), timeout=30)
+    if r.status_code == 200:
+        _rq.delete(url, headers=_gh_headers(),
+                   json={"message": "done", "sha": r.json()["sha"],
+                         "branch": os.environ.get("GITHUB_REF_NAME", "main") or "main"},
+                   timeout=30)
+
+
+# ------------------------------------------------------------------ delivery
+def deliver(s, path, list_title, now, seen):
+    prog = get_progress(path)
+    if prog:
+        shots = [tuple(x) for x in prog["shots"]]
+        sent_count = int(prog.get("sent", 0))
+        title = list_title
+        head_sent = bool(prog.get("head_sent", sent_count > 0))
+        print(f"  resuming at {sent_count}/{len(shots)}", file=sys.stderr)
+    else:
+        t2, shots, poster = detail(s, path)
+        title = t2 or list_title
+        sent_count = 0
+        head_sent = False
+        if not shots:
+            print("  no screenshots, marking seen", file=sys.stderr)
+            seen[hid(path)] = now
+            save_state(STATE_NAME, seen)
+            return True
+        put_progress(path, shots, 0, False)
+        print(f"  {len(shots)} screenshots", file=sys.stderr)
+
+    page = BASE + path
+    if not head_sent:
+        cap = f'🎬 <b><a href="{page}">{title}</a></b>\n{len(shots)} تصویر — فایل اصلی'
+        if tg("sendMessage", chat_id=CHAT, text=cap, parse_mode="HTML",
+              disable_web_page_preview="true"):
+            head_sent = True
+            put_progress(path, shots, sent_count, True)
+            time.sleep(2)
+
+    t0 = time.time()
+    while sent_count < len(shots):
+        if time.time() - t0 > HARD_STOP:
+            print(f"  hard stop at {sent_count}/{len(shots)}", file=sys.stderr)
+            return False
+
+        chunk = shots[sent_count:sent_count + GROUP]
+        urls = [original_url(d, h) for d, h in chunk]
+        blobs = _tg.prepare_photos(urls, log=False)
+        if not blobs:
+            print(f"  group {sent_count} unusable, skipping", file=sys.stderr)
+            sent_count += len(chunk)
+            put_progress(path, shots, sent_count, head_sent)
+            continue
+
+        caption = f'<a href="{page}">{title}</a>' if sent_count == 0 else None
+        ok = _tg.send_album_count(blobs, caption)
+        if ok == len(blobs):
+            sent_count += len(chunk)
+        elif ok > 0:
+            sent_count += ok
+            put_progress(path, shots, sent_count, head_sent)
+            return False
+        else:
+            print(f"  group {sent_count} failed, retrying later", file=sys.stderr)
+            return False
+
+        put_progress(path, shots, sent_count, head_sent)
+        time.sleep(1.5)
+
+    print(f"  complete: {len(shots)} images", file=sys.stderr)
+    seen[hid(path)] = now
+    save_state(STATE_NAME, seen)
+    drop_progress(path)
+    return True
+
+
+# ------------------------------------------------------------------ main
+def main():
+    lock = acquire_lock("xc.lock")
+    if lock is None:
+        print("another run holds the lock, skipping", file=sys.stderr)
+        return 0
+    try:
+        return _run()
+    finally:
+        release_lock("xc.lock")
+
+
+def _run():
+    s = requests.Session()
+    s.headers.update(H)
+
+    seen = load_state(STATE_NAME)
+    items = browse(s)
+    if not items:
+        return 0
+
+    pending = [(p, t) for p, t in items if hid(p) not in seen]
+    if not pending:
+        return 0
+
+    resumable = [x for x in pending if get_progress(x[0])]
+    fresh = [x for x in pending if not get_progress(x[0])]
+    queue = (resumable + fresh)[:MAX_ITEMS]
+
+    if len(pending) > len(queue):
+        print(f"{len(pending) - len(queue)} torrents deferred", file=sys.stderr)
+
+    now = datetime.now(timezone.utc).date().isoformat()
+    done = 0
+    started = time.time()
+
+    for path, title in queue:
+        if time.time() - started > RUN_BUDGET:
+            print("run budget hit", file=sys.stderr)
+            break
+        print(f"torrent {path}", file=sys.stderr)
+        for attempt in range(3):
+            try:
+                if deliver(s, path, title, now, seen):
+                    done += 1
+                break
+            except Exception as e:
+                print(f"failed (try {attempt+1}/3): {e}", file=sys.stderr)
+                time.sleep(5 * (attempt + 1))
+
+    print(f"delivered {done}/{len(queue)}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
