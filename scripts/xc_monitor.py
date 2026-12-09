@@ -189,7 +189,7 @@ def deliver(s, path, list_title, now, seen):
         # verbatim, which is exactly what a magnet needs.
         cap = f'🎬 <b>{title}</b>'
         if magnet:
-            cap += f'\n<code>{escape(magnet)}</code>'
+            cap += f'\n<code>{esc(magnet)}</code>'
         else:
             cap += f'\n<a href="{page}">صفحه‌ی تورنت</a>'
         cap += f'\n{len(shots)} تصویر — فایل اصلی'
