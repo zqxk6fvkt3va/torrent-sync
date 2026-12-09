@@ -46,11 +46,7 @@ H = {"User-Agent": UA,
      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
      "Accept-Language": "en-US,en;q=0.9"}
 
-try:
-    from html import escape as esc
-except ImportError:
-    import html as _h
-    esc = _h.escape
+from html import escape as esc
 
 DETAIL_RE = re.compile(r'href="(/torrents/details/[^"]+)"[^>]*>([^<]{3,200})</a>')
 # the screenshot block: thumbnails on imgtraffic, each wrapped in its viewer link
@@ -188,16 +184,22 @@ def deliver(s, path, list_title, now, seen):
 
     page = BASE + path
     if not head_sent:
-        link = (magnet or page).replace('"', "&quot;")
-        cap = (f'🎬 <b><a href="{link}">{title}</a></b>\n'
-               f'{len(shots)} تصویر — فایل اصلی')
+        # Telegram refuses magnet: as a link target, so it cannot be an <a href>.
+        # A <code> block is the one thing that works: tapping it copies the text
+        # verbatim, which is exactly what a magnet needs.
+        cap = f'🎬 <b>{title}</b>'
+        if magnet:
+            cap += f'\n<code>{escape(magnet)}</code>'
+        else:
+            cap += f'\n<a href="{page}">صفحه‌ی تورنت</a>'
+        cap += f'\n{len(shots)} تصویر — فایل اصلی'
         if not magnet:
             print("  no magnet on the page, linking the page instead", file=sys.stderr)
         
         if tg("sendMessage", chat_id=CHAT, text=cap, parse_mode="HTML",
               disable_web_page_preview="true"):
             head_sent = True
-            put_progress(path, shots, sent_count, True)
+            put_progress(path, shots, sent_count, True, magnet)
             time.sleep(2)
 
     t0 = time.time()
