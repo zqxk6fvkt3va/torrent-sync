@@ -94,7 +94,7 @@ def detail(s, path):
     """Detail page -> (title, [(date, hash), ...], poster_url|None)."""
     r = _get(s, BASE + path, timeout=60)
     if r is None:
-        return "", [], None
+        return "", [], None, ""
     t = r.text
     title = ""
     m = re.search(r"<title>(.*?)</title>", t, re.S)
@@ -112,7 +112,12 @@ def detail(s, path):
     pm = re.search(r'class="detailsposter"[^>]*src="([^"]+)"', t)
     if pm:
         poster = pm.group(1)
-    return esc(title), shots, poster
+
+    magnet = ""
+    mm = re.search(r'href="(magnet:\?xt=urn:btih:[^"]+)"', t)
+    if mm:
+        magnet = mm.group(1).replace("&amp;", "&")
+    return esc(title), shots, poster, magnet
 
 
 def original_url(date, hsh):
@@ -133,9 +138,9 @@ def get_progress(path):
         return None
 
 
-def put_progress(path, shots, sent, head_sent=False):
+def put_progress(path, shots, sent, head_sent=False, magnet=""):
     _save(prog_name(path), {"shots": shots, "sent": sent, "total": len(shots),
-                            "head_sent": bool(head_sent)})
+                            "head_sent": bool(head_sent), "magnet": magnet})
 
 
 def drop_progress(path):
@@ -159,9 +164,10 @@ def deliver(s, path, list_title, now, seen):
         sent_count = int(prog.get("sent", 0))
         title = list_title
         head_sent = bool(prog.get("head_sent", sent_count > 0))
+        magnet = prog.get("magnet", "")
         print(f"  resuming at {sent_count}/{len(shots)}", file=sys.stderr)
     else:
-        t2, shots, poster = detail(s, path)
+        t2, shots, poster, magnet = detail(s, path)
         title = t2 or list_title
         sent_count = 0
         head_sent = False
@@ -170,12 +176,17 @@ def deliver(s, path, list_title, now, seen):
             seen[hid(path)] = now
             save_state(STATE_NAME, seen)
             return True
-        put_progress(path, shots, 0, False)
+        put_progress(path, shots, 0, False, magnet)
         print(f"  {len(shots)} screenshots", file=sys.stderr)
 
     page = BASE + path
     if not head_sent:
-        cap = f'🎬 <b><a href="{page}">{title}</a></b>\n{len(shots)} تصویر — فایل اصلی'
+        link = (magnet or page).replace('"', "&quot;")
+        cap = (f'🎬 <b><a href="{link}">{title}</a></b>\n'
+               f'{len(shots)} تصویر — فایل اصلی')
+        if not magnet:
+            print("  no magnet on the page, linking the page instead", file=sys.stderr)
+        
         if tg("sendMessage", chat_id=CHAT, text=cap, parse_mode="HTML",
               disable_web_page_preview="true"):
             head_sent = True
@@ -194,7 +205,7 @@ def deliver(s, path, list_title, now, seen):
         if not blobs:
             print(f"  group {sent_count} unusable, skipping", file=sys.stderr)
             sent_count += len(chunk)
-            put_progress(path, shots, sent_count, head_sent)
+            put_progress(path, shots, sent_count, head_sent, magnet)
             continue
 
         caption = f'<a href="{page}">{title}</a>' if sent_count == 0 else None
@@ -203,13 +214,13 @@ def deliver(s, path, list_title, now, seen):
             sent_count += len(chunk)
         elif ok > 0:
             sent_count += ok
-            put_progress(path, shots, sent_count, head_sent)
+            put_progress(path, shots, sent_count, head_sent, magnet)
             return False
         else:
             print(f"  group {sent_count} failed, retrying later", file=sys.stderr)
             return False
 
-        put_progress(path, shots, sent_count, head_sent)
+        put_progress(path, shots, sent_count, head_sent, magnet)
         time.sleep(1.5)
 
     print(f"  complete: {len(shots)} images", file=sys.stderr)
