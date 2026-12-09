@@ -34,7 +34,7 @@ jobs:
           XC_CHAT_ID: ${{ secrets.OWNER_ID }}
           GH_PAT: ${{ secrets.STATE_TOKEN }}
           TG_AS_DOCUMENT: "1"
-          XC_MAX_ITEMS: "1"
+          XC_MAX_ITEMS: "20"
         working-directory: scripts
         run: |
           set +e
