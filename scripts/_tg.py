@@ -262,6 +262,17 @@ def _send_range(blobs, caption, sent):
             if _group(blobs, caption):
                 sent[0] += len(blobs)
                 return sent
+            if len(blobs) == 1:
+                # a single document cannot be split any further: send it alone
+                if tg("sendDocument",
+                      files={"document": ("p.jpg", blobs[0], "image/jpeg")},
+                      chat_id=CHAT, disable_notification="true",
+                      caption=caption,
+                      parse_mode="HTML" if caption else None):
+                    sent[0] += 1
+                else:
+                    print("document rejected, skipping", file=sys.stderr)
+                return sent
             mid = len(blobs) // 2
             _send_range(blobs[:mid], caption, sent)
             _send_range(blobs[mid:], None, sent)
