@@ -54,8 +54,10 @@ except ImportError:
 
 DETAIL_RE = re.compile(r'href="(/torrents/details/[^"]+)"[^>]*>([^<]{3,200})</a>')
 # the screenshot block: thumbnails on imgtraffic, each wrapped in its viewer link
-SHOT_RE = re.compile(
-    r'https://imgtraffic\.com/1s/(\d{4}/\d{2}/\d{2})/([A-Za-z0-9]+)\.jpeg')
+# two image hosts are in use; both follow "thumb -> strip a marker -> original"
+_IMG_RE = re.compile(
+    r'https://(?:imgtraffic\.com/1s/(\d{4}/\d{2}/\d{2})/([A-Za-z0-9]+)\.jpeg'
+    r'|rintor\.space/images/(\d{4}/\d{2}/\d{2})/([^"\' ]+?)\.th\.jpg)')
 
 
 def _get(s, url, tries=3, timeout=60, headers=None, **kw):
@@ -102,8 +104,11 @@ def detail(s, path):
         title = re.sub(r"\s*[-|]\s*XXXClub.*$", "", m.group(1)).strip()
 
     shots, seen = [], set()
-    for date, hsh in SHOT_RE.findall(t):
-        k = (date, hsh)
+    for a, b, c, d in _IMG_RE.findall(t):
+        if a:                      # imgtraffic
+            k = ("traffic", a, b)
+        else:                      # rintor
+            k = ("rintor", c, d)
         if k not in seen:
             seen.add(k)
             shots.append(k)
@@ -120,9 +125,11 @@ def detail(s, path):
     return esc(title), shots, poster, magnet
 
 
-def original_url(date, hsh):
-    """/1s/ is the thumbnail; /1/ is the file it links to."""
-    return f"https://imgtraffic.com/1/{date}/{hsh}.jpeg"
+def original_url(shot):
+    host, date, name = shot
+    if host == "traffic":
+        return f"https://imgtraffic.com/1/{date}/{name}.jpeg"
+    return f"https://rintor.space/images/{date}/{name}.jpg"
 
 
 # ------------------------------------------------------- resumable progress
@@ -200,7 +207,7 @@ def deliver(s, path, list_title, now, seen):
             return False
 
         chunk = shots[sent_count:sent_count + GROUP]
-        urls = [original_url(d, h) for d, h in chunk]
+        urls = [original_url(k) for k in chunk]
         blobs = _tg.prepare_photos(urls, log=False)
         if not blobs:
             print(f"  group {sent_count} unusable, skipping", file=sys.stderr)
