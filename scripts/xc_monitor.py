@@ -39,6 +39,8 @@ MAX_ITEMS = int(os.environ.get("XC_MAX_ITEMS", "1"))
 RUN_BUDGET = float(os.environ.get("XC_RUN_BUDGET", "1200"))
 HARD_STOP = float(os.environ.get("XC_HARD_STOP", "1650"))
 GROUP = 10
+# every detail id is PREFIX + a small sequential counter
+PREFIX = os.environ.get("XC_ID_PREFIX", "84573315420138")
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -159,6 +161,109 @@ def drop_progress(path):
                    timeout=30)
 
 
+
+def parse_tail(path):
+    """The detail URL carries a composite id: a constant prefix plus a small
+    sequential counter. Only the tail advances, so that is what we track."""
+    m = re.search(r"~(?P<id>\d+)", path)
+    if not m:
+        return None
+    raw = m.group("id")
+    return int(raw[-5:]) if len(raw) > 8 else int(raw)
+
+
+def build_path(tail):
+    """Rebuild a detail path for a tail we have never seen."""
+    return f"/torrents/details/~{PREFIX}{tail}"
+
+
+def detail_exists(s, tail):
+    """A wrong id still returns 200, so presence is decided by the poster block."""
+    try:
+        r = s.get(f"{BASE}{build_path(tail)}", headers=H, timeout=25)
+    except Exception:
+        return False
+    return r.status_code == 200 and "detailsposter" in r.text
+
+
+def probe_new(s, seen):
+    """Walk the counter past our tip and collect every torrent that exists.
+
+    The browse list is a cursor that loops back on itself, so it only ever
+    exposes a couple of hundred items. The counter is sequential, which makes
+    probing the only way to see everything uploaded since the last run.
+    """
+    listed = [parse_tail(p) for p, _ in browse(s)]
+    listed = [t for t in listed if t]
+    if not listed:
+        return []
+    tip = _load_tip(seen) or max(listed)
+
+    budget = int(os.environ.get("XC_PROBE_MAX", "200"))
+    gap = int(os.environ.get("XC_PROBE_MISSES", "40"))
+    wait = float(os.environ.get("XC_PROBE_GAP", "0.35"))
+
+    found, misses, tail = [], 0, tip + 1
+    probed = 0
+    while misses < gap and probed < budget:
+        if detail_exists(s, tail):
+            p = build_path(tail)
+            if hid(p) not in seen:
+                found.append((p, ""))
+            misses = 0
+            _save_tip(tail)
+        else:
+            misses += 1
+        tail += 1
+        probed += 1
+        time.sleep(wait)
+    print(f"  probe: tip {tip} -> {tip + probed}, {len(found)} new, "
+          f"{misses} misses", file=sys.stderr)
+    return found
+
+
+def _state_url():
+    """The Contents API lives on api.github.com, not on the telegram API host."""
+    from _gh_state import _gh_headers
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    return f"https://api.github.com/repos/{repo}/contents/state/{STATE_NAME}", _gh_headers()
+
+
+def _load_tip(seen):
+    try:
+        import base64 as b64, json as js
+        from _gh_state import _rq
+        url, hdr = _state_url()
+        r = _rq.get(url, headers=hdr, timeout=30)
+        if r.status_code == 200:
+            return int(js.loads(b64.b64decode(r.json()["content"])).get("tail") or 0) or None
+    except Exception:
+        pass
+    return None
+
+
+def _save_tip(tail):
+    """Remember the highest counter we have confirmed, so the next run resumes."""
+    try:
+        import base64 as b64, json as js
+        from _gh_state import _rq
+        url, hdr = _state_url()
+        r = _rq.get(url, headers=hdr, timeout=30)
+        if r.status_code != 200:
+            return
+        cur = js.loads(b64.b64decode(r.json()["content"]))
+        if int(cur.get("tail") or 0) >= tail:
+            return
+        cur["tail"] = tail
+        body = {"message": "probe tip [skip ci]",
+                "content": b64.b64encode(js.dumps(cur).encode()).decode(),
+                "branch": os.environ.get("GITHUB_REF_NAME", "main") or "main",
+                "sha": r.json()["sha"]}
+        _rq.put(url, headers=hdr, json=body, timeout=30)
+    except Exception:
+        pass
+
+
 # ------------------------------------------------------------------ delivery
 def deliver(s, path, list_title, now, seen):
     prog = get_progress(path)
@@ -261,6 +366,15 @@ def _run():
         return 0
 
     pending = [(p, t) for p, t in items if hid(p) not in seen]
+
+    # The list is capped by a looping cursor; ids are sequential, so probe them.
+    try:
+        for p, _t in probe_new(s, seen):
+            if p not in {x for x, _ in pending}:
+                pending.append((p, ""))
+    except Exception as e:
+        print(f"id probe failed: {e}", file=sys.stderr)
+
     if not pending:
         return 0
 
