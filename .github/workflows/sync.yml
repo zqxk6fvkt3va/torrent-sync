@@ -2,7 +2,8 @@ name: torrent-sync
 
 on:
   schedule:
-    - cron: "45 * * * *"     # hourly at :45, clear of :05 :15 :30
+    - cron: "45 * * * *"     # hourly at :45
+    - cron: "15 * * * *"     # and at :15, twice as often
   workflow_dispatch:
   push:
     branches: [main]
