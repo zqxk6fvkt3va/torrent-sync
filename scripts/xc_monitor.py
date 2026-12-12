@@ -280,7 +280,18 @@ def deliver(s, path, list_title, now, seen):
         sent_count = 0
         head_sent = False
         if not shots:
-            print("  no screenshots, marking seen", file=sys.stderr)
+            # Some torrents carry no screenshots at all. Skipping them silently
+            # meant the user never learned they existed, so send a text-only
+            # notice with the title and the magnet instead.
+            print("  no screenshots, sending a text notice", file=sys.stderr)
+            cap = f'🎬 <b>{title}</b>'
+            if magnet:
+                cap += f'\n<code>{esc(magnet)}</code>'
+            else:
+                cap += f'\n<a href="{BASE + path}">صفحه‌ی تورنت</a>'
+            cap += '\n<i>این تورنت تصویری ندارد</i>'
+            tg("sendMessage", chat_id=CHAT, text=cap, parse_mode="HTML",
+               disable_web_page_preview="true")
             seen[hid(path)] = now
             save_state(STATE_NAME, seen)
             return True
